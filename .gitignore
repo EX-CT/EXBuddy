@@ -1,0 +1,9 @@
+/target
+*.pdb
+*.log
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.exbuddy-data/
+scratch/

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/exbuddy-core",
+    "crates/exbuddy-win32",
+    "crates/exbuddy-logs",
+    "crates/exbuddy-settings",
+    "crates/exbuddy-bridge",
+    "crates/exbuddy-ui",
+    "crates/exbuddy-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+gpui-kit = { version = "1.2", default-features = false, features = ["gpui-pre", "component", "assets"] }
+windows = "0.62"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+exbuddy-core = { path = "crates/exbuddy-core" }
+exbuddy-win32 = { path = "crates/exbuddy-win32" }
+exbuddy-settings = { path = "crates/exbuddy-settings" }
+exbuddy-logs = { path = "crates/exbuddy-logs" }
+exbuddy-bridge = { path = "crates/exbuddy-bridge" }
+exbuddy-ui = { path = "crates/exbuddy-ui" }

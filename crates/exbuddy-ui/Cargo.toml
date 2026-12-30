@@ -1,0 +1,17 @@
+[package]
+name = "exbuddy-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+exbuddy-core.workspace = true
+exbuddy-win32.workspace = true
+exbuddy-settings = { path = "../exbuddy-settings" }
+exbuddy-logs = { path = "../exbuddy-logs" }
+exbuddy-bridge = { path = "../exbuddy-bridge" }
+gpui-kit.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+chrono.workspace = true
