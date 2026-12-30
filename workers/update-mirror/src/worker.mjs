@@ -41,6 +41,103 @@ function normalizeRepo(env) {
   return { owner, repo, slug: `${owner}/${repo}` };
 }
 
+function noReleaseResponse(repoSlug, cacheHeader) {
+  const body = {
+    ok: true,
+    has_release: false,
+    repo: repoSlug,
+    source: "cloudflare-mirror",
+    latest: null,
+  };
+  return jsonResponse(body, 200, {
+    "Cache-Control": `public, max-age=${NO_RELEASE_CACHE_TTL_SECS}`,
+    "X-EXBuddy-Cache": cacheHeader,
+  });
+}
+
+async function resolveLatestTagFromRedirect(repo) {
+  const latestPageUrl = `https://github.com/${repo.owner}/${repo.repo}/releases/latest`;
+  const resp = await fetch(latestPageUrl, {
+    method: "GET",
+    redirect: "manual",
+    headers: {
+      "User-Agent": "EXBuddy-Update-Mirror/1.0",
+      Accept: "text/html",
+    },
+  });
+
+  if (resp.status === 404) {
+    return { tag: null, missing: true };
+  }
+
+  if (resp.status >= 300 && resp.status < 400) {
+    const loc = resp.headers.get("Location") || "";
+    const match = loc.match(/\/releases\/tag\/([^/?#]+)$/);
+    if (!match) {
+      return { tag: null, missing: true };
+    }
+    return { tag: decodeURIComponent(match[1]), missing: false };
+  }
+
+  if (resp.status === 200) {
+    return { tag: null, missing: true };
+  }
+
+  throw new Error(`latest_redirect_status_${resp.status}`);
+}
+
+async function probeAssetSize(url) {
+  const resp = await fetch(url, {
+    method: "HEAD",
+    redirect: "follow",
+    headers: { "User-Agent": "EXBuddy-Update-Mirror/1.0" },
+  });
+  if (!resp.ok) {
+    return null;
+  }
+  const clRaw = resp.headers.get("Content-Length");
+  const cl = clRaw ? Number.parseInt(clRaw, 10) : Number.NaN;
+  return Number.isFinite(cl) && cl > 0 ? cl : 0;
+}
+
+async function tryEnrichFromGitHubApi(env, repo, tag) {
+  const ghHeaders = {
+    "User-Agent": "EXBuddy-Update-Mirror/1.0",
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (env.GITHUB_TOKEN) {
+    ghHeaders.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
+  }
+  try {
+    const apiUrl = `https://api.github.com/repos/${repo.owner}/${repo.repo}/releases/tags/${encodeURIComponent(tag)}`;
+    const resp = await fetch(apiUrl, { headers: ghHeaders });
+    if (!resp.ok) {
+      logEvent("info", { event: "github_api_enrich_skipped", tag, status: resp.status });
+      return null;
+    }
+    const raw = await resp.json();
+    const rawNotes = typeof raw.body === "string" ? raw.body : "";
+    const notes = rawNotes.length > 8000 ? `${rawNotes.slice(0, 8000)}\n...` : rawNotes;
+    return {
+      name: typeof raw.name === "string" && raw.name ? raw.name : `EXBuddy ${tag}`,
+      published_at: typeof raw.published_at === "string" ? raw.published_at : "",
+      notes,
+      html_url:
+        typeof raw.html_url === "string" && raw.html_url
+          ? raw.html_url
+          : `https://github.com/${repo.slug}/releases/tag/${encodeURIComponent(tag)}`,
+    };
+  } catch (err) {
+    logEvent("info", {
+      event: "github_api_enrich_error",
+      tag,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
 async function handleLatest(request, env, ctx, url) {
   const repo = normalizeRepo(env);
   const cache = caches.default;
@@ -56,107 +153,80 @@ async function handleLatest(request, env, ctx, url) {
     });
   }
 
-  const ghHeaders = {
-    "User-Agent": "EXBuddy-Update-Mirror/1.0",
-    Accept: "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-  };
-  if (env.GITHUB_TOKEN) {
-    ghHeaders.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
-  }
-
-  const apiUrl = `https://api.github.com/repos/${repo.owner}/${repo.repo}/releases/latest`;
-  let upstream;
+  let resolved;
   try {
-    upstream = await fetch(apiUrl, { headers: ghHeaders });
+    resolved = await resolveLatestTagFromRedirect(repo);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    logEvent("error", { event: "github_latest_fetch_error", repo: repo.slug, error: message });
-    return fallbackLatestFromR2(env, repo.slug, "upstream_network_error");
+    logEvent("error", { event: "github_latest_redirect_error", repo: repo.slug, error: message });
+    return fallbackLatestFromR2(env, repo.slug, message);
   }
 
-  if (upstream.status === 404) {
-    const body = {
-      ok: true,
-      has_release: false,
-      repo: repo.slug,
-      source: "cloudflare-mirror",
-      latest: null,
-    };
-    const resp = jsonResponse(body, 200, {
-      "Cache-Control": `public, max-age=${NO_RELEASE_CACHE_TTL_SECS}`,
-      "X-EXBuddy-Cache": "MISS-NONE",
-    });
+  if (resolved.missing || !resolved.tag) {
+    const resp = noReleaseResponse(repo.slug, "MISS-NONE");
     ctx.waitUntil(cache.put(cacheKey, resp.clone()));
     return resp;
   }
 
-  if (!upstream.ok) {
-    logEvent("error", {
-      event: "github_latest_bad_status",
-      repo: repo.slug,
-      status: upstream.status,
-    });
-    return fallbackLatestFromR2(env, repo.slug, `upstream_status_${upstream.status}`);
-  }
-
-  const raw = await upstream.json();
-  const tag = typeof raw.tag_name === "string" ? raw.tag_name : "";
+  const tag = resolved.tag;
   if (!TAG_RE.test(tag)) {
     logEvent("error", { event: "invalid_release_tag", repo: repo.slug, tag });
     return jsonResponse({ ok: false, error: "invalid_release_tag" }, 502);
   }
 
-  const assets = Array.isArray(raw.assets) ? raw.assets : [];
-  const exeAsset = assets.find(
-    (a) => typeof a?.name === "string" && EXE_NAME_RE.test(a.name),
-  );
-  const sumsAsset = assets.find((a) => a?.name === "SHA256SUMS.txt");
+  const exeName = `EXBuddy-${tag}-windows-x64.exe`;
+  const sumsName = "SHA256SUMS.txt";
+  const exeR2Key = `releases/${tag}/${exeName}`;
+  const exeUpstreamUrl = `https://github.com/${repo.owner}/${repo.repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(exeName)}`;
+  const sumsUpstreamUrl = `https://github.com/${repo.owner}/${repo.repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(sumsName)}`;
 
-  if (!exeAsset || !sumsAsset) {
+  let exeSize = null;
+  let sumsOk = false;
+
+  const r2ExeHead = await env.RELEASES_BUCKET.head(exeR2Key);
+  const r2SumsHead = await env.RELEASES_BUCKET.head(`releases/${tag}/${sumsName}`);
+  if (r2ExeHead && r2SumsHead) {
+    exeSize = r2ExeHead.size;
+    sumsOk = true;
+  } else {
+    const [probedExe, probedSums] = await Promise.all([
+      r2ExeHead ? Promise.resolve(r2ExeHead.size) : probeAssetSize(exeUpstreamUrl),
+      r2SumsHead ? Promise.resolve(r2SumsHead.size) : probeAssetSize(sumsUpstreamUrl),
+    ]);
+    exeSize = probedExe;
+    sumsOk = probedSums !== null;
+  }
+
+  if (exeSize === null || !sumsOk) {
     logEvent("error", {
       event: "release_missing_assets",
       repo: repo.slug,
       tag,
-      hasExe: Boolean(exeAsset),
-      hasSums: Boolean(sumsAsset),
+      hasExe: exeSize !== null,
+      hasSums: sumsOk,
     });
-    return jsonResponse(
-      {
-        ok: true,
-        has_release: false,
-        repo: repo.slug,
-        source: "cloudflare-mirror",
-        latest: null,
-      },
-      200,
-      {
-        "Cache-Control": `public, max-age=${NO_RELEASE_CACHE_TTL_SECS}`,
-        "X-EXBuddy-Cache": "MISS-INCOMPLETE",
-      },
-    );
+    const resp = noReleaseResponse(repo.slug, "MISS-INCOMPLETE");
+    ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+    return resp;
   }
 
-  const rawNotes = typeof raw.body === "string" ? raw.body : "";
-  const notes = rawNotes.length > 8000 ? `${rawNotes.slice(0, 8000)}\n...` : rawNotes;
-
+  const enriched = await tryEnrichFromGitHubApi(env, repo, tag);
   const normalized = {
     ok: true,
     has_release: true,
     repo: repo.slug,
     tag,
     version: tag.replace(/^v/, ""),
-    name: typeof raw.name === "string" && raw.name ? raw.name : tag,
-    published_at: typeof raw.published_at === "string" ? raw.published_at : "",
-    notes,
+    name: enriched?.name ?? `EXBuddy ${tag}`,
+    published_at: enriched?.published_at ?? "",
+    notes: enriched?.notes ?? "",
     html_url:
-      typeof raw.html_url === "string" && raw.html_url
-        ? raw.html_url
-        : `https://github.com/${repo.slug}/releases/tag/${encodeURIComponent(tag)}`,
-    exe_name: exeAsset.name,
-    exe_size: typeof exeAsset.size === "number" ? exeAsset.size : 0,
-    exe_url: `${url.origin}/download/${encodeURIComponent(tag)}/${encodeURIComponent(exeAsset.name)}`,
-    sha256sums_url: `${url.origin}/download/${encodeURIComponent(tag)}/SHA256SUMS.txt`,
+      enriched?.html_url ??
+      `https://github.com/${repo.slug}/releases/tag/${encodeURIComponent(tag)}`,
+    exe_name: exeName,
+    exe_size: exeSize,
+    exe_url: `${url.origin}/download/${encodeURIComponent(tag)}/${encodeURIComponent(exeName)}`,
+    sha256sums_url: `${url.origin}/download/${encodeURIComponent(tag)}/${encodeURIComponent(sumsName)}`,
     source: "cloudflare-mirror",
   };
 
@@ -166,7 +236,7 @@ async function handleLatest(request, env, ctx, url) {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": `public, max-age=${LATEST_CACHE_TTL_SECS}`,
-      "X-EXBuddy-Cache": "MISS-GITHUB",
+      "X-EXBuddy-Cache": enriched ? "MISS-REDIRECT-API" : "MISS-REDIRECT",
     },
   });
 
@@ -183,7 +253,7 @@ async function handleLatest(request, env, ctx, url) {
     }),
   );
 
-  logEvent("info", { event: "latest_refreshed", repo: repo.slug, tag });
+  logEvent("info", { event: "latest_refreshed", repo: repo.slug, tag, enriched: Boolean(enriched) });
   return resp;
 }
 
@@ -237,6 +307,49 @@ function buildRangeResponseHeaders(obj, contentType, filename, hasRange) {
   return { status: 200, headers };
 }
 
+async function fillR2FromUpstream(env, upstreamUrl, r2Key, contentType, customMetadata) {
+  try {
+    if (await env.RELEASES_BUCKET.head(r2Key)) {
+      return;
+    }
+    const bgResp = await fetch(upstreamUrl, {
+      method: "GET",
+      redirect: "follow",
+      headers: { "User-Agent": "EXBuddy-Update-Mirror/1.0" },
+    });
+    if (!bgResp.ok || !bgResp.body) {
+      logEvent("error", {
+        event: "download_r2_bg_fetch_failed",
+        key: r2Key,
+        status: bgResp.status,
+      });
+      return;
+    }
+    const clRaw = bgResp.headers.get("Content-Length");
+    const cl = clRaw ? Number.parseInt(clRaw, 10) : Number.NaN;
+    if (!Number.isFinite(cl) || cl <= 0 || cl > MAX_CACHEABLE_BYTES) {
+      logEvent("error", { event: "download_r2_bg_invalid_len", key: r2Key, contentLength: clRaw });
+      return;
+    }
+
+    const fixed = new FixedLengthStream(cl);
+    await Promise.all([
+      bgResp.body.pipeTo(fixed.writable),
+      env.RELEASES_BUCKET.put(r2Key, fixed.readable, {
+        httpMetadata: { contentType },
+        customMetadata,
+      }),
+    ]);
+    logEvent("info", { event: "download_r2_filled", key: r2Key, size: cl });
+  } catch (err) {
+    logEvent("error", {
+      event: "download_r2_fill_failed",
+      key: r2Key,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 async function handleDownload(request, env, ctx, tag, filename) {
   if (!TAG_RE.test(tag) || !isAllowedAsset(filename)) {
     return jsonResponse({ ok: false, error: "forbidden_asset" }, 403);
@@ -278,13 +391,10 @@ async function handleDownload(request, env, ctx, tag, filename) {
   }
 
   const upstreamUrl = `https://github.com/${repo.owner}/${repo.repo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`;
-  const upstreamHeaders = {
-    "User-Agent": "EXBuddy-Update-Mirror/1.0",
-  };
   const upstream = await fetch(upstreamUrl, {
     method: request.method,
     redirect: "follow",
-    headers: upstreamHeaders,
+    headers: { "User-Agent": "EXBuddy-Update-Mirror/1.0" },
   });
 
   if (!upstream.ok) {
@@ -317,29 +427,15 @@ async function handleDownload(request, env, ctx, tag, filename) {
   }
 
   if (upstream.body && Number.isFinite(cl) && cl > 0 && cl <= MAX_CACHEABLE_BYTES) {
-    const [clientStream, cacheStream] = upstream.body.tee();
-    const fixed = new FixedLengthStream(cl);
     ctx.waitUntil(
-      Promise.all([
-        cacheStream.pipeTo(fixed.writable),
-        env.RELEASES_BUCKET.put(r2Key, fixed.readable, {
-          httpMetadata: { contentType },
-          customMetadata: { tag, filename, repo: repo.slug },
-        }),
-      ])
-        .then(() => {
-          logEvent("info", { event: "download_r2_filled", key: r2Key, size: cl });
-        })
-        .catch((err) => {
-          logEvent("error", {
-            event: "download_r2_fill_failed",
-            key: r2Key,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }),
+      fillR2FromUpstream(env, upstreamUrl, r2Key, contentType, {
+        tag,
+        filename,
+        repo: repo.slug,
+      }),
     );
     outHeaders.set("X-EXBuddy-Cache", "MISS-FILLING-R2");
-    return new Response(clientStream, { status: 200, headers: outHeaders });
+    return new Response(upstream.body, { status: 200, headers: outHeaders });
   }
 
   outHeaders.set("X-EXBuddy-Cache", "MISS-STREAM");
