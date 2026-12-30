@@ -1407,12 +1407,12 @@ fn main() {
                                                 format!("（跳过 {} 项）", rep.skipped.len())
                                             };
                                             let yaml_txt = if rep.public_updated { " + YAML" } else { "" };
+                                            let prefs_txt = if rep.prefs_updated { " + prefs.ini" } else { "" };
                                             let _ = tx.send(BgResult::StudioApplied {
                                                 notice: format!(
-                                                    "写入成功：{} 角色 / {} 账号{} · 备份 {}{skip_txt}",
+                                                    "写入成功：{} 角色 / {} 账号{yaml_txt}{prefs_txt} · 备份 {}{skip_txt}",
                                                     rep.char_updated,
                                                     rep.user_updated,
-                                                    yaml_txt,
                                                     rep.backup_name
                                                 ),
                                                 is_error: false,

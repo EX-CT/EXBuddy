@@ -271,6 +271,10 @@ pub struct StudioUiState {
     pub clone_info_panels: bool,
     /// 批量写入 `core_public__.yaml`。
     pub apply_public_yaml: bool,
+    /// 批量写入 `prefs.ini`（客户端语言与分隔符）。
+    pub apply_prefs_ini: bool,
+    /// 只读检测到的 EVE 启动器语言（如 `ZH` / `EN`）。
+    pub launcher_language_hint: Option<String>,
 }
 
 impl StudioUiState {
@@ -316,6 +320,8 @@ impl StudioUiState {
             clone_damage_msg: false,
             clone_info_panels: false,
             apply_public_yaml: false,
+            apply_prefs_ini: false,
+            launcher_language_hint: None,
         }
     }
 }
@@ -643,8 +649,27 @@ impl ExBuddyApp {
     pub fn load_eve_profile_by_id(&mut self, id: &str) {
         let dir = self.data_paths.root().join("eve-profiles");
         match load_eve_profile(&dir, id) {
-            Ok(Some((name, doc))) => {
+            Ok(Some((name, mut doc))) => {
+                if doc.prefs_ini_path.is_none() {
+                    let candidate = doc
+                        .public_yaml_path
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .map(|d| d.join("prefs.ini"))
+                        .filter(|p| p.is_file())
+                        .or_else(|| self.studio.doc.prefs_ini_path.clone().filter(|p| p.is_file()))
+                        .or_else(|| {
+                            self.settings_catalog
+                                .first()
+                                .and_then(|s| s.profiles.first())
+                                .map(|p| p.path.join("prefs.ini"))
+                                .filter(|p| p.is_file())
+                        });
+                    doc.prefs_ini_path = candidate;
+                }
                 self.studio.doc = doc;
+                self.studio.launcher_language_hint =
+                    exbuddy_settings::detect_eve_launcher_language();
                 self.studio.active_eve_profile_id = Some(id.to_owned());
                 self.studio.active_eve_profile_name = name.clone();
                 self.studio.loaded = true;
@@ -879,6 +904,8 @@ impl ExBuddyApp {
                     self.studio.ov_apply_user_targets.push(up.clone());
                 }
                 self.studio.doc = doc;
+                self.studio.launcher_language_hint =
+                    exbuddy_settings::detect_eve_launcher_language();
                 self.studio.loaded = true;
                 self.studio.dirty = false;
                 self.studio.selected_ov_preset_idx = 0;

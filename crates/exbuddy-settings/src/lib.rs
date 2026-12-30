@@ -13,6 +13,7 @@ pub mod esi;
 pub mod groups_catalog;
 pub mod inspect;
 pub mod overview;
+pub mod prefs_ini;
 pub mod public_yaml;
 pub mod scanner;
 pub mod shortcuts;
@@ -29,6 +30,10 @@ pub use groups_catalog::{
 };
 pub use inspect::{EveDatInspection, EveWindowLayoutItem, decode_dat_json, inspect_eve_dat};
 pub use overview::{OverviewFile, backup_overview, list_overview_files};
+pub use prefs_ini::{
+    EvePrefsConfig, KNOWN_EVE_LANGUAGES, detect_eve_launcher_language, load_prefs_ini,
+    normalize_language_id, parse_prefs_ini_content, save_prefs_ini, update_prefs_ini_content,
+};
 pub use public_yaml::{
     EvePublicConfig, load_public_yaml, parse_public_yaml_content, save_public_yaml,
     update_public_yaml_content,

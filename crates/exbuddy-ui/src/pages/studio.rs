@@ -9,11 +9,11 @@ use std::path::PathBuf;
 
 use exbuddy_core::PixelRect;
 use exbuddy_settings::{
-    CORE_CATEGORIES, EVE_SHORTCUT_CATALOG, KNOWN_SUPPRESS_KEYS, OVERVIEW_COLUMNS,
-    SHORTCUT_CATEGORIES, SimSceneMode, SimWindow, SimWindowTier, StudioApplyOptions,
-    audit_preset_missing_in_category, detect_shortcut_conflicts, detect_studio_collisions,
-    eve_cmd_label_zh, overview_column_label, overview_state_label, suppress_label_zh,
-    vk_tuple_to_label,
+    CORE_CATEGORIES, EVE_SHORTCUT_CATALOG, KNOWN_EVE_LANGUAGES, KNOWN_SUPPRESS_KEYS,
+    OVERVIEW_COLUMNS, SHORTCUT_CATEGORIES, SimSceneMode, SimWindow, SimWindowTier,
+    StudioApplyOptions, audit_preset_missing_in_category, detect_shortcut_conflicts,
+    detect_studio_collisions, eve_cmd_label_zh, overview_column_label, overview_state_label,
+    suppress_label_zh, vk_tuple_to_label,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -3301,7 +3301,60 @@ fn ov_global_btn(
 
 fn render_display_audio_tab(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -> impl IntoElement {
     let pubc = &app.studio.doc.public;
+    let prefs = &app.studio.doc.prefs;
     let user = &app.studio.doc.user;
+
+    let mut lang_btns = div().flex().flex_row().flex_wrap().gap(px(3.));
+    for &(code, label) in KNOWN_EVE_LANGUAGES {
+        let active = prefs.language_id.eq_ignore_ascii_case(code);
+        let code_owned = code.to_owned();
+        lang_btns = lang_btns.child(
+            choice_button(
+                SharedString::from(format!("st-lang-{code}")),
+                format!("{code} {label}"),
+                active,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.studio.doc.prefs.language_id = code_owned.clone();
+                this.studio.dirty = true;
+                cx.notify();
+            })),
+        );
+    }
+
+    let launcher_status = match app.studio.launcher_language_hint.as_deref() {
+        Some(launcher_lang) if !launcher_lang.eq_ignore_ascii_case(&prefs.language_id) => div()
+            .text_size(px(10.5))
+            .text_color(colors::warn())
+            .child(format!(
+                "检测到 EVE 启动器语言为 {launcher_lang}，与目标 {} 不一致；启动游戏前请在 EVE 启动器右上角设置中同步切换，否则启动器可能覆盖 prefs.ini。",
+                prefs.language_id
+            )),
+        Some(launcher_lang) => div()
+            .text_size(px(10.5))
+            .text_color(colors::muted())
+            .child(format!(
+                "EVE 启动器当前语言：{launcher_lang}（已与工作台一致）"
+            )),
+        None => div()
+            .text_size(px(10.5))
+            .text_color(colors::dim())
+            .child("未检测到 EVE 启动器语言设置（只读检测，EXBuddy 不会修改启动器文件）。"),
+    };
+
+    let prefs_card = section(
+        "客户端语言与全局环境（prefs.ini）",
+        Some(format!("当前 languageID={}", prefs.language_id).into()),
+    )
+    .child(setting_row(
+        "客户端语言",
+        format!(
+            "小数点 '{}' / 千分位 '{}' · 仅修改语言项，原样保留全部连接与网络参数。",
+            prefs.decimal_sep, prefs.digit_sep
+        ),
+        lang_btns,
+    ))
+    .child(launcher_status);
 
     let display_card = section(
         "显示模式、分辨率、UI 缩放与字体（core_public__.yaml）",
@@ -3591,6 +3644,7 @@ fn render_display_audio_tab(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -> i
         .flex()
         .flex_col()
         .gap(px(8.))
+        .child(prefs_card)
         .child(display_card)
         .child(gfx_card)
         .child(fx_card)
@@ -4321,7 +4375,8 @@ fn render_batch_apply_tab(
             .child(apply_mod_btn("st-am-ov", "总览与多窗分屏", app.studio.apply_overview, "ov", cx))
             .child(apply_mod_btn("st-am-hk", "游戏快捷键", app.studio.apply_shortcuts, "hk", cx))
             .child(apply_mod_btn("st-am-cfx", "操控、特效与弹窗静默", app.studio.apply_controls_fx_suppress, "cfx", cx))
-            .child(apply_mod_btn("st-am-yaml", "全局分辨率 / 画质 / 音量", app.studio.apply_public_yaml, "yaml", cx)),
+            .child(apply_mod_btn("st-am-yaml", "全局分辨率 / 画质 / 音量", app.studio.apply_public_yaml, "yaml", cx))
+            .child(apply_mod_btn("st-am-prefs", "客户端语言 (prefs.ini)", app.studio.apply_prefs_ini, "prefs", cx)),
     )
     .child(
         div()
@@ -4361,11 +4416,16 @@ fn render_batch_apply_tab(
             "写入前自动创建统一回滚快照，并对每个 .dat 执行 blue-marshal 回编校验"
         },
         format!(
-            "将更新 {} 角色 / {} 账号{}",
+            "将更新 {} 角色 / {} 账号{}{}",
             app.studio.apply_char_targets.len(),
             app.studio.apply_user_targets.len(),
             if app.studio.apply_public_yaml {
                 " + core_public__.yaml"
+            } else {
+                ""
+            },
+            if app.studio.apply_prefs_ini {
+                " + prefs.ini"
             } else {
                 ""
             }
@@ -4384,6 +4444,7 @@ fn render_batch_apply_tab(
                         char_targets: this.studio.apply_char_targets.clone(),
                         user_targets: this.studio.apply_user_targets.clone(),
                         apply_public_yaml: this.studio.apply_public_yaml,
+                        apply_prefs_ini: this.studio.apply_prefs_ini,
                         apply_window_layout: this.studio.apply_window_layout,
                         apply_stack_public_chats: this.studio.apply_stack_public_chats,
                         apply_overview: this.studio.apply_overview,
@@ -4427,6 +4488,7 @@ fn apply_mod_btn(id: &'static str, lbl: &'static str, on: bool, kind: &'static s
             "neo" => s.clone_neocom = !s.clone_neocom,
             "info" => s.clone_info_panels = !s.clone_info_panels,
             "yaml" => s.apply_public_yaml = !s.apply_public_yaml,
+            "prefs" => s.apply_prefs_ini = !s.apply_prefs_ini,
             _ => {}
         }
         cx.notify();

@@ -1,7 +1,8 @@
 //! EVE 窗口与全量设置模拟器（EVE Studio）核心数据模型、碰撞检测与无损批量写入器。
 //!
 //! 将 `core_char_*.dat`（窗口/堆栈/Neocom/探针分离）、`core_user_*.dat`（总览/战斗特效/弹窗屏蔽/快捷键）
-//! 与 `core_public__.yaml`（分辨率/UI缩放/字体/画质档位/音量）统一建模为可实时编辑、可回滚的文档。
+//! 与 `core_public__.yaml`（分辨率/UI缩放/字体/画质档位/音量）及 `prefs.ini`（客户端语言/分隔符）
+//! 统一建模为可实时编辑、可回滚的文档。
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -12,6 +13,7 @@ use serde_json::{Map, Value as JsonValue, json};
 
 use crate::backup::create_snapshot;
 use crate::inspect::decode_dat_json;
+use crate::prefs_ini::{EvePrefsConfig, load_prefs_ini, update_prefs_ini_content};
 use crate::public_yaml::{EvePublicConfig, load_public_yaml, update_public_yaml_content};
 
 /// 模拟器预览场景。
@@ -421,6 +423,8 @@ pub struct EveStudioDocument {
     pub source_user_path: Option<PathBuf>,
     /// 全局 `core_public__.yaml` 路径。
     pub public_yaml_path: Option<PathBuf>,
+    /// 全局 `prefs.ini` 路径（客户端语言与分隔符）。
+    pub prefs_ini_path: Option<PathBuf>,
     /// Neocom 宽度（逻辑像素，通常 `45`）。
     pub neocom_width: i64,
     /// 探针扫描器是否嵌入星系图（`false` 时可与其他扫描窗合并成标签夹）。
@@ -449,6 +453,8 @@ pub struct EveStudioDocument {
     pub user: UserSettingsModel,
     /// 全局显示、画质、字体、音量。
     pub public: EvePublicConfig,
+    /// 全局客户端语言与分隔符（`prefs.ini`）。
+    pub prefs: EvePrefsConfig,
 }
 
 impl Default for EveStudioDocument {
@@ -459,6 +465,7 @@ impl Default for EveStudioDocument {
             source_char_path: None,
             source_user_path: None,
             public_yaml_path: None,
+            prefs_ini_path: None,
             neocom_width: 45,
             map_probe_embedded: false,
             map_direction_embedded: false,
@@ -483,6 +490,7 @@ impl Default for EveStudioDocument {
             windows: curated_template_windows(),
             user: UserSettingsModel::default(),
             public,
+            prefs: EvePrefsConfig::default(),
         };
         doc.apply_recommended_template();
         doc
@@ -1379,6 +1387,18 @@ pub fn load_studio_document(
         doc.recompute_desktop();
     }
 
+    let candidate_prefs = public_yaml_path
+        .and_then(Path::parent)
+        .or_else(|| char_path.and_then(Path::parent))
+        .or_else(|| user_path.and_then(Path::parent))
+        .map(|dir| dir.join("prefs.ini"));
+    if let Some(pp) = candidate_prefs
+        && pp.is_file()
+    {
+        doc.prefs = load_prefs_ini(&pp)?;
+        doc.prefs_ini_path = Some(pp);
+    }
+
     if let Some(cp) = char_path
         && cp.is_file()
     {
@@ -1971,6 +1991,8 @@ pub struct StudioApplyOptions {
     pub user_targets: Vec<PathBuf>,
     /// 是否写回 `core_public__.yaml`。
     pub apply_public_yaml: bool,
+    /// 是否写回 `prefs.ini`（客户端语言与分隔符）。
+    pub apply_prefs_ini: bool,
     /// 是否写入窗口布局与标签夹。
     pub apply_window_layout: bool,
     /// 是否自动收纳所有公共频道进 `ChatWindowStack`。
@@ -2006,6 +2028,8 @@ pub struct StudioApplyReport {
     pub user_updated: usize,
     /// 是否成功更新 `core_public__.yaml`。
     pub public_updated: bool,
+    /// 是否成功更新 `prefs.ini`。
+    pub prefs_updated: bool,
     /// 跳过的条目及原因。
     pub skipped: Vec<String>,
 }
@@ -2184,6 +2208,39 @@ pub fn apply_studio_document(
         all_backup_files.push(yp.clone());
     }
 
+    let resolved_prefs_path: Option<PathBuf> = if opts.apply_prefs_ini {
+        doc.prefs_ini_path
+            .as_deref()
+            .filter(|p| p.is_file())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                doc.public_yaml_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|d| d.join("prefs.ini"))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                opts.char_targets
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(|d| d.join("prefs.ini"))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                opts.user_targets
+                    .first()
+                    .and_then(|p| p.parent())
+                    .map(|d| d.join("prefs.ini"))
+                    .filter(|p| p.is_file())
+            })
+    } else {
+        None
+    };
+    if let Some(ref pp) = resolved_prefs_path {
+        all_backup_files.push(pp.clone());
+    }
+
     if all_backup_files.is_empty() {
         return Err("请至少勾选一个写入模块与目标文件".to_owned());
     }
@@ -2193,6 +2250,7 @@ pub fn apply_studio_document(
     let mut char_updated = 0usize;
     let mut user_updated = 0usize;
     let mut public_updated = false;
+    let mut prefs_updated = false;
 
     // 1. 写入角色级 core_char_*.dat
     if need_char {
@@ -2917,11 +2975,20 @@ pub fn apply_studio_document(
         public_updated = true;
     }
 
+    // 4. 写入全局 prefs.ini（已包含在统一快照内）
+    if let Some(ref pp) = resolved_prefs_path {
+        let raw = fs::read_to_string(pp).map_err(|e| format!("读取 {} 失败: {e}", pp.display()))?;
+        let updated = update_prefs_ini_content(&raw, &doc.prefs);
+        atomic_write(pp, updated.as_bytes())?;
+        prefs_updated = true;
+    }
+
     Ok(StudioApplyReport {
         backup_name: snap.name,
         char_updated,
         user_updated,
         public_updated,
+        prefs_updated,
         skipped,
     })
 }
@@ -3228,6 +3295,7 @@ mod tests {
                 char_targets: vec![char_path.clone()],
                 user_targets: vec![user_path.clone()],
                 apply_public_yaml: true,
+                apply_prefs_ini: false,
                 apply_window_layout: true,
                 apply_stack_public_chats: true,
                 apply_overview: true,
@@ -3657,6 +3725,52 @@ mod tests {
         let reloaded = load_studio_document(Some(&char_path), Some(&user_path), None).unwrap();
         assert_eq!(reloaded.health_display_mode, 1);
         assert!(reloaded.enable_window_blur);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_load_and_apply_round_trips_prefs_ini_with_backup() {
+        let dir =
+            std::env::temp_dir().join(format!("exbuddy-studio-prefs-{}", uuid::Uuid::new_v4()));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&dir).unwrap();
+        let prefs_path = dir.join("prefs.ini");
+        let orig = "clusterMode=LOCAL\r\nclusterName=RIVENDELL@RIVENDELL\r\ndebug=0\r\ndecimal=.\r\ndigit=,\r\neulaagreed=0\r\nhost=0\r\ninputhost=localhost\r\nlanguageID=EN\r\nmachoNet.acceptThreadCount=20\r\nnewbie=1\r\nport=26000";
+        fs::write(&prefs_path, orig).unwrap();
+
+        let char_path = dir.join("core_char_1.dat");
+        fs::write(&char_path, round_trip_encode(&json!({"bytes:windows": {}})).unwrap()).unwrap();
+
+        let mut doc = load_studio_document(Some(&char_path), None, None).unwrap();
+        assert_eq!(doc.prefs_ini_path.as_deref(), Some(prefs_path.as_path()));
+        assert_eq!(doc.prefs.language_id, "EN");
+
+        doc.prefs.language_id = "ZH".to_owned();
+        let rep = apply_studio_document(
+            &doc,
+            &StudioApplyOptions {
+                apply_prefs_ini: true,
+                ..StudioApplyOptions::default()
+            },
+            &backups,
+            false,
+        )
+        .expect("apply prefs.ini only");
+        assert_eq!(rep.char_updated, 0);
+        assert_eq!(rep.user_updated, 0);
+        assert!(!rep.public_updated);
+        assert!(rep.prefs_updated);
+        assert!(rep.skipped.is_empty());
+
+        let updated = fs::read_to_string(&prefs_path).unwrap();
+        assert_eq!(updated, orig.replace("languageID=EN", "languageID=ZH"));
+
+        let snap_dir = backups.join(&rep.backup_name);
+        let restored = crate::backup::restore_snapshot(&snap_dir, &dir, false)
+            .expect("restore snapshot with prefs.ini");
+        assert_eq!(restored, 1);
+        assert_eq!(fs::read_to_string(&prefs_path).unwrap(), orig);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -13,10 +13,10 @@ use exbuddy_settings::{
     CORE_CATEGORIES, EveGroupsCache, EveStudioDocument, SimSceneMode, StudioApplyOptions,
     SyncModule, WindowPatchSpec, apply_potato_graphics, apply_studio_document,
     audit_preset_missing_in_category, clone_dat_files, delete_eve_profile,
-    detect_studio_collisions, enable_full_graphics, inspect_eve_dat, list_eve_profiles,
-    list_overview_files, list_snapshots, load_eve_profile, load_studio_document,
-    patch_eve_char_layout, restore_snapshot, save_eve_profile, scan_eve_settings,
-    selective_sync_dat, sync_groups_from_esi,
+    detect_eve_launcher_language, detect_studio_collisions, enable_full_graphics,
+    inspect_eve_dat, list_eve_profiles, list_overview_files, list_snapshots, load_eve_profile,
+    load_prefs_ini, load_studio_document, patch_eve_char_layout, restore_snapshot,
+    save_eve_profile, scan_eve_settings, selective_sync_dat, sync_groups_from_esi,
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -271,7 +271,7 @@ pub fn tools_list() -> Value {
         }),
         json!({
             "name": "get_eve_studio_document",
-            "description": "Read a unified EVE Studio document (windows, notification/damage/general message anchors, target origin, HUD offsets, shortcuts, suppress flags, overview, and core_public__.yaml graphics/audio) plus collision diagnostics.",
+            "description": "Read a unified EVE Studio document (windows, notification/damage/general message anchors, target origin, HUD offsets, shortcuts, suppress flags, overview, core_public__.yaml graphics/audio, and prefs.ini client language) plus collision diagnostics and read-only launcher language hint.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -279,13 +279,14 @@ pub fn tools_list() -> Value {
                     "character": { "type": "string", "description": "Character name, numeric ID, or .dat path" },
                     "account": { "type": "string", "description": "Account numeric ID or core_user_*.dat path" },
                     "public_yaml_path": { "type": "string" },
+                    "prefs_ini_path": { "type": "string" },
                     "include_default_overview_presets": { "type": "boolean" }
                 }
             }
         }),
         json!({
             "name": "apply_eve_studio_document",
-            "description": "Merge-patch or apply a full EVE Studio document to selected char/user .dat files and/or core_public__.yaml (requires mcp_allow_agent_write_settings = true and NO running EVE clients; creates unified backup snapshot + blue-marshal round-trip verify).",
+            "description": "Merge-patch or apply a full EVE Studio document to selected char/user .dat files, core_public__.yaml, and/or prefs.ini (requires mcp_allow_agent_write_settings = true and NO running EVE clients; creates unified backup snapshot + blue-marshal round-trip verify).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -293,12 +294,14 @@ pub fn tools_list() -> Value {
                     "profile_id": { "type": "string" },
                     "base_character": { "type": "string" },
                     "base_account": { "type": "string" },
+                    "prefs_ini_path": { "type": "string" },
                     "char_targets": { "type": "array", "items": { "type": "string" }, "description": "Character names/IDs/paths, or ['all']" },
                     "user_targets": { "type": "array", "items": { "type": "string" }, "description": "Account IDs/paths, or ['all']" },
                     "modules": {
                         "type": "object",
                         "properties": {
                             "apply_public_yaml": { "type": "boolean" },
+                            "apply_prefs_ini": { "type": "boolean" },
                             "apply_window_layout": { "type": "boolean" },
                             "apply_stack_public_chats": { "type": "boolean" },
                             "apply_overview": { "type": "boolean" },
@@ -317,7 +320,7 @@ pub fn tools_list() -> Value {
         }),
         json!({
             "name": "restore_eve_backup",
-            "description": "Restore a previous unified backup snapshot (.dat and .yaml files) back into an EVE profile directory (requires write guard + no running EVE clients).",
+            "description": "Restore a previous unified backup snapshot (.dat, .yaml, and .ini files) back into an EVE profile directory (requires write guard + no running EVE clients).",
             "inputSchema": {
                 "type": "object",
                 "required": ["snapshot_name"],
@@ -841,6 +844,15 @@ async fn handle_tool_call(state: &Arc<BridgeState>, id: Value, params: &Value) -
 
             match loaded {
                 Ok((profile_name, mut doc)) => {
+                    if let Some(pp_str) = args.get("prefs_ini_path").and_then(Value::as_str) {
+                        let pp = PathBuf::from(pp_str);
+                        if pp.is_file() {
+                            if let Ok(prefs) = load_prefs_ini(&pp) {
+                                doc.prefs = prefs;
+                            }
+                            doc.prefs_ini_path = Some(pp);
+                        }
+                    }
                     let collisions =
                         detect_studio_collisions(&doc, SimSceneMode::Space, &[], true);
                     let mut hidden_default_preset_count = 0usize;
@@ -854,6 +866,7 @@ async fn handle_tool_call(state: &Arc<BridgeState>, id: Value, params: &Value) -
                     tool_text(
                         json!({
                             "profile_name": profile_name,
+                            "launcher_language": detect_eve_launcher_language(),
                             "hidden_default_preset_count": hidden_default_preset_count,
                             "collisions": collisions,
                             "doc": doc
@@ -900,7 +913,7 @@ async fn handle_tool_call(state: &Arc<BridgeState>, id: Value, params: &Value) -
             let user_targets =
                 resolve_target_list(args.get("user_targets"), &root, &cache, DatTargetFilter::UserOnly);
 
-            let base_doc = if let Some(pid) = args.get("profile_id").and_then(Value::as_str) {
+            let mut base_doc = if let Some(pid) = args.get("profile_id").and_then(Value::as_str) {
                 match load_eve_profile(&profiles_dir_from_root(&data_root), pid) {
                     Ok(Some((_, d))) => d,
                     Ok(None) => {
@@ -935,6 +948,20 @@ async fn handle_tool_call(state: &Arc<BridgeState>, id: Value, params: &Value) -
                 }
             };
 
+            if let Some(pp_str) = args.get("prefs_ini_path").and_then(Value::as_str) {
+                let pp = PathBuf::from(pp_str);
+                if pp.is_file() {
+                    base_doc.prefs_ini_path = Some(pp);
+                }
+            } else if base_doc.prefs_ini_path.is_none() {
+                let (_, _, default_yaml) = default_studio_paths(&root);
+                base_doc.prefs_ini_path = default_yaml
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|d| d.join("prefs.ini"))
+                    .filter(|p| p.is_file());
+            }
+
             let doc: EveStudioDocument = if let Some(patch_val) = args.get("doc") {
                 let mut merged = serde_json::to_value(&base_doc).unwrap_or_else(|_| json!({}));
                 merge_json_patch(&mut merged, patch_val.clone());
@@ -961,6 +988,7 @@ async fn handle_tool_call(state: &Arc<BridgeState>, id: Value, params: &Value) -
                             "char_updated": rep.char_updated,
                             "user_updated": rep.user_updated,
                             "public_updated": rep.public_updated,
+                            "prefs_updated": rep.prefs_updated,
                             "skipped": rep.skipped
                         }),
                         false,
@@ -1787,6 +1815,7 @@ fn parse_studio_apply_options(
     let has_explicit = !m.is_empty();
     StudioApplyOptions {
         apply_public_yaml: get_b("apply_public_yaml", false),
+        apply_prefs_ini: get_b("apply_prefs_ini", false),
         apply_window_layout: get_b(
             "apply_window_layout",
             if has_explicit { false } else { !char_targets.is_empty() },
