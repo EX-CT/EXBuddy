@@ -974,7 +974,8 @@ impl ExBuddyApp {
             .map(|a| format!("MCP {a}"))
             .unwrap_or_else(|| "MCP 未启动".to_owned());
         let facts = format!(
-            "v0.1.0 · 预设「{preset_name}」· 槽位 {slot_count} · 在线 {client_count} · {mcp_tag}"
+            "v{} · 预设「{preset_name}」· 槽位 {slot_count} · 在线 {client_count} · {mcp_tag}",
+            env!("CARGO_PKG_VERSION")
         );
         let data_root = self.data_paths.root().to_path_buf();
 

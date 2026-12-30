@@ -436,7 +436,7 @@ pub async fn handle_mcp_post(
             json!({
                 "protocolVersion": "2024-11-05",
                 "capabilities": { "tools": {}, "resources": {} },
-                "serverInfo": { "name": "exbuddy-mcp", "version": "0.1.0" }
+                "serverInfo": { "name": "exbuddy-mcp", "version": env!("CARGO_PKG_VERSION") }
             }),
         ),
         "notifications/initialized" => rpc_ok(id, json!({})),

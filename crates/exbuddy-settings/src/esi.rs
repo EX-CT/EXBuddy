@@ -56,7 +56,7 @@ pub fn resolve_character_names(
     let payload = serde_json::to_string(&missing).map_err(|e| e.to_string())?;
     let mut resp = ureq::post("https://esi.evetech.net/latest/universe/names/")
         .header("Content-Type", "application/json")
-        .header("User-Agent", "EXBuddy/0.1.0")
+        .header("User-Agent", concat!("EXBuddy/", env!("CARGO_PKG_VERSION")))
         .send(payload.as_bytes())
         .map_err(|e| format!("ESI 查询失败: {e}"))?;
 

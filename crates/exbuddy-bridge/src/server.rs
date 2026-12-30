@@ -44,7 +44,7 @@ async fn health_handler(State(state): State<Arc<BridgeState>>) -> Json<serde_jso
     Json(json!({
         "ok": true,
         "service": "exbuddy-bridge",
-        "version": "0.1.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "ws_clients": state.ws_clients.load(Ordering::Relaxed)
     }))
 }
