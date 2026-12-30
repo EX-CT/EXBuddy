@@ -1,0 +1,75 @@
+name: Release Windows Single-File
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    name: Build & Publish Windows x64 Single-File EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$') {
+            throw "Invalid release tag format: $tag"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "exe_name=EXBuddy-$tag-windows-x64.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build optimized single-file binary
+        run: cargo build --release -p exbuddy-app --bin exbuddy
+
+      - name: Stage release artifacts and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $exeName = "${{ steps.meta.outputs.exe_name }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Path "target/release/exbuddy.exe" -Destination "dist/$exeName" -Force
+          $hash = (Get-FileHash -Path "dist/$exeName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $line = "$hash  $exeName`n"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS.txt"), $line, $utf8NoBom)
+          Get-ChildItem dist | Format-Table Name, Length
+          Get-Content dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: EXBuddy ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ### 下载（Windows x64 免安装单文件版）
+            - **国内加速镜像（Cloudflare + R2）**：https://update.exbuddy.exct.online/download/${{ steps.meta.outputs.tag }}/${{ steps.meta.outputs.exe_name }}
+            - **SHA-256 校验文件**：`SHA256SUMS.txt`（内置自动更新器会自动强校验哈希后再替换）
+            - **GitHub 官方附件**：见下方 Assets
+          files: |
+            dist/${{ steps.meta.outputs.exe_name }}
+            dist/SHA256SUMS.txt

@@ -26,6 +26,8 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+ureq = "3"
+sha2 = "0.11"
 
 exbuddy-core = { path = "crates/exbuddy-core" }
 exbuddy-win32 = { path = "crates/exbuddy-win32" }
@@ -33,3 +35,9 @@ exbuddy-settings = { path = "crates/exbuddy-settings" }
 exbuddy-logs = { path = "crates/exbuddy-logs" }
 exbuddy-bridge = { path = "crates/exbuddy-bridge" }
 exbuddy-ui = { path = "crates/exbuddy-ui" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

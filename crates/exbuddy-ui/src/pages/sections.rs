@@ -1238,7 +1238,7 @@ pub fn render_general_sections(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -
         .child(data_card)
 }
 
-/// 9. 关于 EXBuddy 页面（版本、EX-CT 仓库、合规声明、技术栈与参考致谢）。
+/// 9. 关于 EXBuddy 页面（版本、自动更新与镜像、EX-CT 仓库、合规声明、技术栈与参考致谢）。
 pub fn render_about(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -> impl IntoElement {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     const REPO_URL: &str = "https://github.com/EX-CT/EXBuddy";
@@ -1248,7 +1248,8 @@ pub fn render_about(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -> impl Into
     let data_root = app.data_paths.root().to_path_buf();
     let logs_dir = app.data_paths.logs_dir();
     let info_text = format!(
-        "EXBuddy v{VERSION} (Windows x64 / Rust + GPUI)\nDeveloper: elwina ({DEV_GITHUB_URL})\nIn-game: {DEV_EVE_NAME}\nOrg: EX-CT ({ORG_URL})\nRepo: {REPO_URL}\nLicense: GPL-3.0-or-later\nData: {}",
+        "EXBuddy v{VERSION} (Windows x64 / Rust + GPUI)\nDeveloper: elwina ({DEV_GITHUB_URL})\nIn-game: {DEV_EVE_NAME}\nOrg: EX-CT ({ORG_URL})\nRepo: {REPO_URL}\nLicense: GPL-3.0-or-later\nUpdate Mirror: {}\nData: {}",
+        app.config.general.update.mirror_base_url,
         data_root.display()
     );
 
@@ -1293,7 +1294,12 @@ pub fn render_about(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -> impl Into
                 .flex_wrap()
                 .gap(px(4.))
                 .pt(px(2.))
-                .child(mini_primary("about-copy-repo", "复制仓库地址").on_click(cx.listener(
+                .child(mini_primary("about-open-repo", "打开仓库主页").on_click(cx.listener(
+                    |this, _, _, _| {
+                        this.emit_command(UiCommand::OpenExternalUrl(REPO_URL.to_owned()));
+                    },
+                )))
+                .child(mini("about-copy-repo", "复制仓库地址").on_click(cx.listener(
                     |this, _, _, cx| {
                         let _ = exbuddy_win32::clipboard::set_clipboard_text(REPO_URL);
                         this.status_notice = Some((format!("已复制 {REPO_URL}"), false));
@@ -1314,6 +1320,215 @@ pub fn render_about(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -> impl Into
                     exbuddy_win32::shell::open_folder_in_explorer(&data_root);
                 })),
         );
+
+    let upd_cfg = &app.config.general.update;
+    let upd_status = &app.update_status;
+    let is_busy = upd_status.is_busy();
+    let mirror_display = if upd_cfg.mirror_base_url.trim().is_empty() {
+        "（未配置，仅直连 GitHub 官方源）".to_owned()
+    } else {
+        upd_cfg.mirror_base_url.clone()
+    };
+    let is_default_mirror = upd_cfg.mirror_base_url.trim() == exbuddy_core::DEFAULT_UPDATE_MIRROR_URL;
+
+    let (status_label, status_color, status_detail): (String, _, Option<String>) = match upd_status {
+        exbuddy_core::UpdateStatus::Idle => (
+            "未检查".to_owned(),
+            colors::muted(),
+            Some("启动后将自动静默检查一次；也可点击下方按钮手动检查。".to_owned()),
+        ),
+        exbuddy_core::UpdateStatus::Checking => (
+            "正在检查…".to_owned(),
+            colors::info(),
+            Some("正在请求更新镜像与 Release 元数据…".to_owned()),
+        ),
+        exbuddy_core::UpdateStatus::UpToDate { checked_at, source } => (
+            "已是最新版".to_owned(),
+            colors::ok(),
+            Some(format!("当前 v{VERSION} 已是最新（{checked_at} · {source}）")),
+        ),
+        exbuddy_core::UpdateStatus::NoReleaseYet { checked_at, source } => (
+            "暂无正式版".to_owned(),
+            colors::muted(),
+            Some(format!("远端尚未发布 GitHub Release（{checked_at} · {source}）")),
+        ),
+        exbuddy_core::UpdateStatus::Available {
+            release,
+            checked_at,
+        } => {
+            let size_mb = release.exe_size as f64 / (1024.0 * 1024.0);
+            let src_label = if release.source == "cloudflare-mirror" {
+                "Cloudflare 镜像"
+            } else {
+                "GitHub 官方"
+            };
+            (
+                format!("发现 {}", release.tag),
+                colors::accent2(),
+                Some(format!(
+                    "{} · {:.1} MB · {src_label}（检查于 {checked_at}）",
+                    release.name, size_mb
+                )),
+            )
+        }
+        exbuddy_core::UpdateStatus::Downloading {
+            tag,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let dl_mb = *downloaded_bytes as f64 / (1024.0 * 1024.0);
+            if *total_bytes > 0 {
+                let pct = ((*downloaded_bytes as f64 / *total_bytes as f64) * 100.0).min(100.0);
+                let tot_mb = *total_bytes as f64 / (1024.0 * 1024.0);
+                (
+                    format!("下载中 {pct:.0}%"),
+                    colors::info(),
+                    Some(format!("{tag}：{dl_mb:.1} / {tot_mb:.1} MB（下载完成后自动校验 SHA-256）")),
+                )
+            } else {
+                (
+                    "下载中…".to_owned(),
+                    colors::info(),
+                    Some(format!("{tag}：已下载 {dl_mb:.1} MB")),
+                )
+            }
+        }
+        exbuddy_core::UpdateStatus::Verifying { tag } => (
+            "校验哈希…".to_owned(),
+            colors::accent2(),
+            Some(format!("正在对 {tag} 执行 SHA-256 完整性强校验…")),
+        ),
+        exbuddy_core::UpdateStatus::Applying { tag } => (
+            "正在重启…".to_owned(),
+            colors::accent2(),
+            Some(format!("已通过校验，正在原子替换 {tag} 并拉起新版本…")),
+        ),
+        exbuddy_core::UpdateStatus::Error(err) => (
+            "检查/更新失败".to_owned(),
+            colors::bad(),
+            Some(err.clone()),
+        ),
+    };
+
+    let available_release = match upd_status {
+        exbuddy_core::UpdateStatus::Available { release, .. } => Some(release.as_ref().clone()),
+        _ => None,
+    };
+
+    let mut update_card = section("自动更新与 Cloudflare 镜像", Some(status_label.clone().into()))
+        .child(kv_row("当前版本", format!("v{VERSION}"), Some(colors::fg())))
+        .child(kv_row("更新状态", status_label, Some(status_color)))
+        .child(kv_row("加速镜像", mirror_display, Some(colors::info())))
+        .when_some(status_detail, |el, detail| {
+            el.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(colors::muted())
+                    .child(detail),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(4.))
+                .pt(px(2.))
+                .child(
+                    mini("about-upd-check", if is_busy { "处理中…" } else { "检查更新" }).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if !this.update_status.is_busy() {
+                                this.emit_command(UiCommand::CheckForUpdates);
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                )
+                .when_some(available_release.clone(), |el, rel| {
+                    let rel_dl = rel.clone();
+                    let rel_url = rel.html_url.clone();
+                    el.child(
+                        mini_primary("about-upd-install", "立即下载并更新").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if !this.update_status.is_busy() {
+                                    this.emit_command(UiCommand::StartUpdateDownload(rel_dl.clone()));
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    )
+                    .when(!rel_url.is_empty(), |el2| {
+                        el2.child(mini("about-upd-notes-link", "查看发布说明").on_click(
+                            cx.listener(move |this, _, _, _| {
+                                this.emit_command(UiCommand::OpenExternalUrl(rel_url.clone()));
+                            }),
+                        ))
+                    })
+                })
+                .child(mini("about-upd-releases", "打开发布页").on_click(cx.listener(
+                    |this, _, _, _| {
+                        this.emit_command(UiCommand::OpenExternalUrl(
+                            exbuddy_core::GITHUB_RELEASES_PAGE.to_owned(),
+                        ));
+                    },
+                )))
+                .child(
+                    choice_button(
+                        "about-upd-auto",
+                        "启动静默检查",
+                        upd_cfg.auto_check_on_startup,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mutate_config(|c| {
+                            c.general.update.auto_check_on_startup =
+                                !c.general.update.auto_check_on_startup;
+                        });
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    choice_button(
+                        "about-upd-fallback",
+                        "失败回退 GitHub",
+                        upd_cfg.fallback_to_github,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mutate_config(|c| {
+                            c.general.update.fallback_to_github =
+                                !c.general.update.fallback_to_github;
+                        });
+                        cx.notify();
+                    })),
+                )
+                .when(!is_default_mirror, |el| {
+                    el.child(mini("about-upd-reset-mirror", "恢复默认镜像").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.mutate_config(|c| {
+                                c.general.update.mirror_base_url =
+                                    exbuddy_core::DEFAULT_UPDATE_MIRROR_URL.to_owned();
+                            });
+                            cx.notify();
+                        },
+                    )))
+                }),
+        );
+
+    if let Some(rel) = available_release
+        && !rel.notes.trim().is_empty()
+    {
+        update_card = update_card.child(
+            div()
+                .mt(px(4.))
+                .p(px(6.))
+                .rounded(px(2.))
+                .bg(colors::bg())
+                .border_1()
+                .border_color(colors::line())
+                .text_size(px(11.))
+                .text_color(colors::muted())
+                .child(rel.notes),
+        );
+    }
 
     let dev_card = section("开发者与游戏内 ISK 捐赠", Some("欢迎打赏支持".into()))
         .child(kv_row("开发者", "elwina", Some(colors::fg())))
@@ -1372,7 +1587,7 @@ pub fn render_about(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -> impl Into
 
     let stack_card = section("技术栈与开源参考致谢", None)
         .child(kv_row("核心框架", "Rust (Edition 2024) · GPUI / gpui-kit · Direct3D 11", None))
-        .child(kv_row("关键组件", "blue-marshal · axum (Streamable HTTP MCP) · windows-rs · ureq", None))
+        .child(kv_row("关键组件", "blue-marshal · axum (Streamable HTTP MCP) · windows-rs · ureq · sha2", None))
         .child(kv_row("参考与致谢", "eve-o-preview · wangym5106/eve-ime-fix · PyEveLiveDPS · EVE-O Setting Manager · CCP ESI API", None));
 
     div()
@@ -1381,10 +1596,11 @@ pub fn render_about(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -> impl Into
         .gap(px(8.))
         .child(page_title(
             "关于 EXBuddy",
-            "版本信息、EX-CT 仓库地址、EULA 合规承诺与开源致谢。",
+            "版本信息、自动更新与 Cloudflare 加速镜像、EX-CT 仓库地址与开源致谢。",
             Some(status_tag(format!("v{VERSION}"), colors::accent2())),
         ))
         .child(hero_card)
+        .child(update_card)
         .child(dev_card)
         .child(meta_card)
         .child(eula_card)

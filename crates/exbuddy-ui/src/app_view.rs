@@ -91,6 +91,12 @@ pub enum UiCommand {
         /// 目标文件与模块勾选选项。
         opts: StudioApplyOptions,
     },
+    /// 立即检查远端更新（Cloudflare 镜像优先，失败回退 GitHub）。
+    CheckForUpdates,
+    /// 开始下载并校验指定 Release 的单文件更新包，成功后自动热替换重启。
+    StartUpdateDownload(exbuddy_core::ReleaseInfo),
+    /// 使用系统默认浏览器打开外部 HTTP/HTTPS 链接。
+    OpenExternalUrl(String),
 }
 
 /// 当前正在按键录入的热键目标。
@@ -370,6 +376,8 @@ pub struct ExBuddyApp {
     pub hotkey_focus: gpui::FocusHandle,
     /// 当前正在等待键盘录入的热键目标。
     pub capturing_key: Option<KeyCaptureTarget>,
+    /// 自动更新实时状态。
+    pub update_status: exbuddy_core::UpdateStatus,
     /// 最近一次保存提示或错误。
     pub status_notice: Option<(String, bool)>,
     /// 运行时指令通道（由 `exbuddy-app` 注入）。
@@ -439,6 +447,7 @@ impl ExBuddyApp {
             studio,
             hotkey_focus,
             capturing_key: None,
+            update_status: exbuddy_core::UpdateStatus::Idle,
             status_notice: initial_notice,
             ui_cmd_tx: None,
         }
@@ -981,6 +990,26 @@ impl ExBuddyApp {
                     }))
                     .child(status_tag(env_lbl, env_col))
             })
+            .when_some(
+                match &self.update_status {
+                    exbuddy_core::UpdateStatus::Available { release, .. } => {
+                        Some(release.tag.clone())
+                    }
+                    _ => None,
+                },
+                |el, tag| {
+                    el.child(
+                        div()
+                            .id("hdr-update-badge")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_page(Page::About);
+                                cx.notify();
+                            }))
+                            .child(status_tag(format!("新版本 {tag}"), colors::accent2())),
+                    )
+                },
+            )
             .child(
                 mini("hdr-dps", "DPS 曲线").on_click(cx.listener(|this, _, _, cx| {
                     this.emit_command(UiCommand::ToggleDpsOverlay);
@@ -1059,7 +1088,22 @@ impl ExBuddyApp {
                         this.set_page(page);
                         cx.notify();
                     }))
-                    .child(div().text_size(px(12.)).child(page.label())),
+                    .child(div().flex_1().text_size(px(12.)).child(page.label()))
+                    .when(
+                        page == Page::About
+                            && matches!(
+                                self.update_status,
+                                exbuddy_core::UpdateStatus::Available { .. }
+                            ),
+                        |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(colors::accent2())
+                                    .child("新版"),
+                            )
+                        },
+                    ),
             );
         }
 
@@ -1301,7 +1345,10 @@ impl ExBuddyApp {
             .child(
                 div()
                     .text_color(colors::dim())
-                    .child(format!("{save_label} · EX-CT · EXBuddy v0.1.0")),
+                    .child(format!(
+                        "{save_label} · EX-CT · EXBuddy v{}",
+                        env!("CARGO_PKG_VERSION")
+                    )),
             )
     }
 }

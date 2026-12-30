@@ -7,6 +7,7 @@ pub mod hotkeys;
 pub mod layout;
 pub mod paths;
 pub mod slot_binder;
+pub mod updater;
 
 pub use config::{
     AccountSlot, AppConfig, CURRENT_SCHEMA_VERSION, ChannelEntry, CycleGroup, DpsOverlaySettings,
@@ -26,3 +27,7 @@ pub use layout::{
 };
 pub use paths::DataPaths;
 pub use slot_binder::{SlotAssignment, SlotBinder};
+pub use updater::{
+    DEFAULT_UPDATE_MIRROR_URL, GITHUB_RELEASES_PAGE, GITHUB_REPO_SLUG, ReleaseInfo, UpdateSettings,
+    UpdateStatus, is_newer_version, normalize_mirror_base_url, parse_sha256sums,
+};

@@ -1649,8 +1649,10 @@ dependencies = [
  "exbuddy-win32",
  "gpui-kit",
  "serde_json",
+ "sha2",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "uuid",
 ]
 

@@ -22,6 +22,9 @@ pub struct SingleInstanceGuard {
     handle: HANDLE,
 }
 
+// `CreateMutexW` 以 `bInitialOwner = false` 创建内核对象句柄，`CloseHandle` 在同进程任意线程调用均安全。
+unsafe impl Send for SingleInstanceGuard {}
+
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         if !self.handle.is_invalid() {

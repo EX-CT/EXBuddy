@@ -24,3 +24,23 @@ pub fn open_folder_in_explorer(path: &Path) {
         );
     }
 }
+
+/// 在系统默认浏览器中安全打开 HTTP/HTTPS URL。
+pub fn open_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return false;
+    }
+    let url_wide = crate::wide_null(trimmed);
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(url_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (ret.0 as isize) > 32
+}

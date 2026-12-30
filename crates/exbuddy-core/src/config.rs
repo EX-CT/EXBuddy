@@ -703,6 +703,9 @@ pub struct GeneralSettings {
     /// 全局 EVE 账号档案表（跨全部槽位预设共享，只需配置一次）。
     #[serde(default)]
     pub eve_accounts: Vec<EveAccountProfile>,
+    /// 自动更新与 Cloudflare 镜像配置。
+    #[serde(default)]
+    pub update: crate::updater::UpdateSettings,
 }
 
 impl Default for GeneralSettings {
@@ -729,6 +732,7 @@ impl Default for GeneralSettings {
             dps_overlay: DpsOverlaySettings::default(),
             channels: ChannelEntry::built_ins(),
             eve_accounts: Vec::new(),
+            update: crate::updater::UpdateSettings::default(),
         }
     }
 }
@@ -812,6 +816,8 @@ impl AppConfig {
         if self.general.channels.is_empty() {
             self.general.channels = ChannelEntry::built_ins();
         }
+        self.general.update.mirror_base_url =
+            crate::updater::normalize_mirror_base_url(&self.general.update.mirror_base_url);
     }
 
     /// 获取当前激活预设。

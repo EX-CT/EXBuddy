@@ -4,6 +4,8 @@
 
 extern crate gpui_kit as gpui;
 
+mod updater;
+
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -109,6 +111,11 @@ enum BgResult {
     StudioApplied {
         notice: String,
         is_error: bool,
+    },
+    UpdateStatusChanged(exbuddy_core::UpdateStatus),
+    UpdateReadyToApply {
+        tag: String,
+        new_exe_path: std::path::PathBuf,
     },
 }
 
@@ -442,7 +449,10 @@ fn build_runtime_settings_json(cfg: &AppConfig) -> serde_json::Value {
         "dps_avg_window_secs": g.dps_overlay.avg_window_secs,
         "dps_graph_span_secs": g.dps_overlay.graph_span_secs,
         "mcp_allow_agent_write_settings": g.mcp_allow_agent_write_settings,
-        "mcp_allow_agent_switch_window": g.mcp_allow_agent_switch_window
+        "mcp_allow_agent_switch_window": g.mcp_allow_agent_switch_window,
+        "update_auto_check_on_startup": g.update.auto_check_on_startup,
+        "update_mirror_base_url": g.update.mirror_base_url,
+        "update_fallback_to_github": g.update.fallback_to_github
     })
 }
 
@@ -520,10 +530,14 @@ fn main() {
     exbuddy_win32::dpi::enable_per_monitor_dpi();
 
     #[cfg(windows)]
-    let Some(_instance_guard) = exbuddy_win32::single_instance::acquire() else {
+    let Some(instance_guard_raw) = exbuddy_win32::single_instance::acquire() else {
         exbuddy_win32::single_instance::notify_existing();
         return;
     };
+    #[cfg(windows)]
+    let instance_guard_shared = Arc::new(Mutex::new(Some(instance_guard_raw)));
+
+    updater::cleanup_old_binary();
 
     let data_paths = DataPaths::default_from_env();
     let _ = data_paths.ensure_dirs();
@@ -557,7 +571,7 @@ fn main() {
     let char_cache_path = data_paths.root().join("char-names-cache.json");
     let initial_char_cache = CharNameCache::load(&char_cache_path);
 
-    let (tray_handle, tray_rx) = match exbuddy_win32::tray::start_tray("EXBuddy — EVE 多开管家") {
+    let (tray_handle_raw, tray_rx) = match exbuddy_win32::tray::start_tray("EXBuddy — EVE 多开管家") {
         Ok((handle, rx)) => {
             tracing::info!("系统托盘线程已启动");
             (Some(handle), Some(rx))
@@ -567,6 +581,8 @@ fn main() {
             (None, None)
         }
     };
+    let tray_handle_shared = Arc::new(Mutex::new(tray_handle_raw));
+    let tray_handle_for_loop = Arc::clone(&tray_handle_shared);
 
     let ime_handle = match ime_fix::ImeFixHandle::start(
         config.general.ime_fix_enabled,
@@ -617,7 +633,7 @@ fn main() {
     };
 
     // M4：后台统一日志采集器
-    let (log_handle, log_rx) = match LogCollectorHandle::start(
+    let (log_handle_raw, log_rx) = match LogCollectorHandle::start(
         env_boot.gamelogs.path.clone(),
         env_boot.chatlogs.path.clone(),
         data_paths.unified_dir(),
@@ -636,6 +652,8 @@ fn main() {
             (None, None)
         }
     };
+    let log_handle_shared = Arc::new(Mutex::new(log_handle_raw));
+    let log_handle_for_loop = Arc::clone(&log_handle_shared);
 
     // M5：MCP / WebSocket 双向中转枢纽
     let initial_scanned_channels: Vec<serde_json::Value> =
@@ -690,6 +708,15 @@ fn main() {
     let (ui_cmd_tx, ui_cmd_rx) = mpsc::channel::<UiCommand>();
     let (overlay_action_tx, overlay_action_rx) = mpsc::channel::<OverlayAction>();
     let (bg_result_tx, bg_result_rx) = mpsc::channel::<BgResult>();
+    if config.general.update.auto_check_on_startup {
+        let tx = bg_result_tx.clone();
+        let upd_cfg = config.general.update.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(5));
+            let status = updater::check_for_updates(env!("CARGO_PKG_VERSION"), &upd_cfg);
+            let _ = tx.send(BgResult::UpdateStatusChanged(status));
+        });
+    }
 
     let data_paths_cleanup = data_paths.clone();
     let last_pids_shared: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
@@ -697,6 +724,8 @@ fn main() {
     let frame_cap_managed_shared: Arc<Mutex<bool>> =
         Arc::new(Mutex::new(initial_frame_cap_enabled));
     let frame_cap_managed_for_loop = Arc::clone(&frame_cap_managed_shared);
+    #[cfg(windows)]
+    let instance_guard_for_loop = Arc::clone(&instance_guard_shared);
 
     gpui_kit::application()
         .with_assets(exbuddy_ui::ExBuddyAssets)
@@ -937,6 +966,74 @@ fn main() {
                                         cx.notify();
                                     });
                                 });
+                            }
+                            BgResult::UpdateStatusChanged(status) => {
+                                cx.update(|cx| {
+                                    view_entity.update(cx, |app, cx| {
+                                        app.update_status = status;
+                                        cx.notify();
+                                    });
+                                });
+                            }
+                            BgResult::UpdateReadyToApply { tag, new_exe_path } => {
+                                cx.update(|cx| {
+                                    view_entity.update(cx, |app, cx| {
+                                        app.update_status = exbuddy_core::UpdateStatus::Applying {
+                                            tag: tag.clone(),
+                                        };
+                                        app.status_notice = Some((
+                                            format!("正在应用更新 {tag} 并重启 EXBuddy…"),
+                                            false,
+                                        ));
+                                        cx.notify();
+                                    });
+                                });
+                                let pids: Vec<u32> =
+                                    cached_assignments.iter().map(|a| a.client.pid).collect();
+                                let managed = *frame_cap_managed_for_loop
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let swap_res = updater::swap_and_relaunch(&new_exe_path, || {
+                                    restore_runtime_overrides(data_paths.root(), &pids, managed);
+                                    drop(bridge_handle.take());
+                                    drop(
+                                        tray_handle_for_loop
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .take(),
+                                    );
+                                    drop(
+                                        log_handle_for_loop
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .take(),
+                                    );
+                                    #[cfg(windows)]
+                                    drop(
+                                        instance_guard_for_loop
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .take(),
+                                    );
+                                });
+                                match swap_res {
+                                    Ok(()) => {
+                                        tracing::info!(%tag, "自动更新热替换完成，准备退出旧实例");
+                                        cx.update(|cx| cx.quit());
+                                        return;
+                                    }
+                                    Err(err) => {
+                                        tracing::error!(error = %err, %tag, "自动更新应用失败");
+                                        cx.update(|cx| {
+                                            view_entity.update(cx, |app, cx| {
+                                                app.update_status =
+                                                    exbuddy_core::UpdateStatus::Error(err.clone());
+                                                app.status_notice = Some((err, true));
+                                                cx.notify();
+                                            });
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1329,6 +1426,79 @@ fn main() {
                                         }
                                     }
                                 });
+                            }
+                            UiCommand::CheckForUpdates => {
+                                let upd_cfg = cx.update(|cx| {
+                                    view_entity.update(cx, |app, cx| {
+                                        app.update_status = exbuddy_core::UpdateStatus::Checking;
+                                        cx.notify();
+                                        app.config.general.update.clone()
+                                    })
+                                });
+                                let tx = bg_result_tx.clone();
+                                thread::spawn(move || {
+                                    let status = updater::check_for_updates(
+                                        env!("CARGO_PKG_VERSION"),
+                                        &upd_cfg,
+                                    );
+                                    let _ = tx.send(BgResult::UpdateStatusChanged(status));
+                                });
+                            }
+                            UiCommand::StartUpdateDownload(release) => {
+                                let tag = release.tag.clone();
+                                cx.update(|cx| {
+                                    view_entity.update(cx, |app, cx| {
+                                        app.update_status =
+                                            exbuddy_core::UpdateStatus::Downloading {
+                                                tag: tag.clone(),
+                                                downloaded_bytes: 0,
+                                                total_bytes: release.exe_size,
+                                            };
+                                        cx.notify();
+                                    });
+                                });
+                                let tx = bg_result_tx.clone();
+                                thread::spawn(move || {
+                                    let tx_prog = tx.clone();
+                                    let tag_prog = tag.clone();
+                                    let tx_ver = tx.clone();
+                                    let tag_ver = tag.clone();
+                                    let res = updater::download_and_verify_update(
+                                        &release,
+                                        move |downloaded_bytes, total_bytes| {
+                                            let _ = tx_prog.send(BgResult::UpdateStatusChanged(
+                                                exbuddy_core::UpdateStatus::Downloading {
+                                                    tag: tag_prog.clone(),
+                                                    downloaded_bytes,
+                                                    total_bytes,
+                                                },
+                                            ));
+                                        },
+                                        move || {
+                                            let _ = tx_ver.send(BgResult::UpdateStatusChanged(
+                                                exbuddy_core::UpdateStatus::Verifying {
+                                                    tag: tag_ver,
+                                                },
+                                            ));
+                                        },
+                                    );
+                                    match res {
+                                        Ok(new_exe_path) => {
+                                            let _ = tx.send(BgResult::UpdateReadyToApply {
+                                                tag,
+                                                new_exe_path,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(BgResult::UpdateStatusChanged(
+                                                exbuddy_core::UpdateStatus::Error(err),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                            UiCommand::OpenExternalUrl(url) => {
+                                let _ = shell::open_url(&url);
                             }
                         }
                     }
@@ -2274,7 +2444,17 @@ fn main() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     restore_runtime_overrides(data_paths_cleanup.root(), &last_pids, frame_cap_managed);
-    drop(log_handle);
-    drop(tray_handle);
+    drop(
+        log_handle_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(),
+    );
+    drop(
+        tray_handle_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(),
+    );
     tracing::info!("EXBuddy 已优雅退出");
 }
