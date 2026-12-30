@@ -1410,14 +1410,16 @@ pub fn load_studio_document(
                 if let Some(blur) = find_unwrapped(ui, "enableWindowBlur").and_then(as_bool_loose) {
                     doc.enable_window_blur = blur;
                 }
-                if let Some(hm) =
-                    find_unwrapped(ui, "shipHudNew_healthDisplayMode").and_then(JsonValue::as_i64)
-                {
-                    doc.health_display_mode = hm.clamp(0, 1);
+            if let Some(hm) = find_unwrapped(ui, "shipHudNew_healthDisplayMode") {
+                    if let Some(s) = hm.as_str() {
+                        doc.health_display_mode = match strip_key_prefix(s) {
+                            "exact" | "numeric" | "absolute" => 1,
+                            _ => 0,
+                        };
+                    } else if let Some(n) = hm.as_i64() {
+                        doc.health_display_mode = n.clamp(0, 1);
+                    }
                 }
-            }
-            if let Some(blur) = find_unwrapped(root, "enableWindowBlur").and_then(as_bool_loose) {
-                doc.enable_window_blur = blur;
             }
             if let Some(notif) = find_section(root, "notifications")
                 && let Some(arr) = find_unwrapped(notif, "notification_badge_offset")
@@ -2072,8 +2074,58 @@ fn set_section_bool_tuple(sec: &mut Map<String, JsonValue>, field: &str, value: 
     sec.insert(key, json!({ "tuple": ["long:134429433263547062", value] }));
 }
 
+fn set_suppress_flag(sec: &mut Map<String, JsonValue>, field: &str, value: bool) {
+    let key = find_key_variant(sec, field);
+    if !value {
+        sec.remove(&key);
+        return;
+    }
+    let clean = strip_key_prefix(field);
+    let default_code: i64 = match clean {
+        "suppress.AskLogoffToCharacterSelection"
+        | "suppress.AskQuitGame"
+        | "suppress.ConConfirmCreateContract"
+        | "suppress.ConNonEmptyContainer2"
+        | "suppress.ConNonEmptyShip"
+        | "suppress.WormholeJumpingFromHiSec" => 6, // Win32 IDYES
+        _ => 1,                                    // Win32 IDOK
+    };
+    if let Some(arr) = sec
+        .get_mut(&key)
+        .and_then(|v| v.get_mut("tuple"))
+        .and_then(JsonValue::as_array_mut)
+        && arr.len() == 2
+    {
+        if let Some(existing_code) = arr[1].as_i64()
+            && existing_code != 0
+        {
+            return;
+        }
+        arr[1] = JsonValue::from(default_code);
+        return;
+    }
+    sec.insert(
+        key,
+        json!({ "tuple": ["long:134429433263547062", default_code] }),
+    );
+}
+
 fn round_trip_encode(json: &JsonValue) -> Result<Vec<u8>, String> {
     let val = blue_marshal::from_json(json).map_err(|e| format!("JSON 回转失败: {e}"))?;
+    if let blue_marshal::Value::Dict(pairs) = &val {
+        for (k, v) in pairs {
+            if !matches!(v, blue_marshal::Value::Dict(_)) {
+                let key_name = match k {
+                    blue_marshal::Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                    blue_marshal::Value::Str(s) => s.clone(),
+                    other => format!("{other:?}"),
+                };
+                return Err(format!(
+                    "拒绝写入损坏的 .dat 顶层结构：键 '{key_name}' 的值不是字典对象"
+                ));
+            }
+        }
+    }
     let encoded = blue_marshal::encode(&val, &blue_marshal::EncodeOptions::default())
         .map_err(|e| format!("重新编码失败: {e}"))?;
     blue_marshal::decode(&encoded).map_err(|e| format!("回编校验解码失败: {e}"))?;
@@ -2410,13 +2462,21 @@ pub fn apply_studio_document(
                 if opts.apply_hud_camera_qol {
                     set_section_bool_tuple(ui_sec, "enableWindowBlur", doc.enable_window_blur);
                     let hm_key = find_key_variant(ui_sec, "shipHudNew_healthDisplayMode");
+                    let hm_val = JsonValue::String(
+                        if doc.health_display_mode == 1 {
+                            "bytes:exact"
+                        } else {
+                            "bytes:proportional"
+                        }
+                        .to_owned(),
+                    );
                     let hm_updated = ui_sec
                         .get_mut(&hm_key)
                         .and_then(|v| v.get_mut("tuple"))
                         .and_then(JsonValue::as_array_mut)
                         .is_some_and(|arr| {
                             if arr.len() == 2 {
-                                arr[1] = JsonValue::from(doc.health_display_mode.clamp(0, 1));
+                                arr[1] = hm_val.clone();
                                 true
                             } else {
                                 false
@@ -2425,7 +2485,7 @@ pub fn apply_studio_document(
                     if !hm_updated {
                         ui_sec.insert(
                             hm_key,
-                            json!({ "tuple": ["long:134429433263547062", doc.health_display_mode.clamp(0, 1)] }),
+                            json!({ "tuple": ["long:134429433263547062", hm_val] }),
                         );
                     }
                 }
@@ -2481,9 +2541,7 @@ pub fn apply_studio_document(
                     }
                 }
             }
-            if opts.apply_hud_camera_qol {
-                set_section_bool_tuple(root_map, "enableWindowBlur", doc.enable_window_blur);
-            }
+            // 不再写入顶层 root_map["enableWindowBlur"]：EVE 原生顶层键必须始终为分节字典 {}。
 
             match round_trip_encode(&root) {
                 Ok(bytes) => {
@@ -2640,20 +2698,29 @@ pub fn apply_studio_document(
                         }
                     }
                     let off_key = find_key_variant(ui_sec, "cameraOffset");
-                    let off_val = JsonValue::from(doc.user.cam_offset.clamp(-0.5, 0.5));
+                    let clamped_off = doc.user.cam_offset.clamp(-0.5, 0.5);
                     let updated_off = ui_sec
                         .get_mut(&off_key)
                         .and_then(|v| v.get_mut("tuple"))
                         .and_then(JsonValue::as_array_mut)
                         .is_some_and(|arr| {
                             if arr.len() == 2 {
-                                arr[1] = off_val.clone();
+                                if clamped_off.abs() < 1e-6 && arr[1].is_i64() {
+                                    arr[1] = JsonValue::from(0);
+                                } else {
+                                    arr[1] = JsonValue::from(clamped_off);
+                                }
                                 true
                             } else {
                                 false
                             }
                         });
                     if !updated_off {
+                        let off_val = if clamped_off.abs() < 1e-6 {
+                            JsonValue::from(0)
+                        } else {
+                            JsonValue::from(clamped_off)
+                        };
                         ui_sec.insert(
                             off_key,
                             json!({ "tuple": ["long:134429433263547062", off_val] }),
@@ -2669,7 +2736,7 @@ pub fn apply_studio_document(
                 }
                 if let Some(sup_sec) = root_map.get_mut(&sup_key).and_then(JsonValue::as_object_mut) {
                     for (k, &val) in &doc.user.suppress_flags {
-                        set_section_bool_tuple(sup_sec, k, val);
+                        set_suppress_flag(sup_sec, k, val);
                     }
                 }
             }
@@ -3485,6 +3552,111 @@ mod tests {
             .and_then(JsonValue::as_object)
             .unwrap();
         assert!(tab0.contains_key("bytes:color"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trip_encode_rejects_non_dict_top_level_key() {
+        let corrupted = json!({
+            "bytes:ui": {},
+            "bytes:enableWindowBlur": { "tuple": ["long:134429433263547062", true] }
+        });
+        let err = round_trip_encode(&corrupted).expect_err("must reject non-dict top-level key");
+        assert!(err.contains("enableWindowBlur"));
+    }
+
+    #[test]
+    fn apply_hud_qol_and_suppress_preserve_native_eve_types() {
+        let dir =
+            std::env::temp_dir().join(format!("exbuddy-types-test-{}", uuid::Uuid::new_v4()));
+        let backups = dir.join("backups");
+        fs::create_dir_all(&dir).unwrap();
+        let char_path = dir.join("core_char_1.dat");
+        let user_path = dir.join("core_user_1.dat");
+
+        let base_char = json!({
+            "bytes:ui": {
+                "bytes:shipHudNew_healthDisplayMode": { "tuple": ["long:134429433263547062", "bytes:proportional"] }
+            },
+            "bytes:enableWindowBlur": {},
+            "bytes:windows": {}
+        });
+        let base_user = json!({
+            "bytes:ui": {
+                "bytes:cameraOffset": { "tuple": ["long:134429433263547062", 0] }
+            },
+            "bytes:suppress": {
+                "bytes:suppress.AskQuitGame": { "tuple": ["long:134429433263547062", 6] },
+                "bytes:suppress.TradeShipWarning": { "tuple": ["long:134429433263547062", 1] }
+            }
+        });
+        fs::write(&char_path, round_trip_encode(&base_char).unwrap()).unwrap();
+        fs::write(&user_path, round_trip_encode(&base_user).unwrap()).unwrap();
+
+        let mut doc = load_studio_document(Some(&char_path), Some(&user_path), None).unwrap();
+        assert_eq!(doc.health_display_mode, 0);
+        doc.enable_window_blur = true;
+        doc.health_display_mode = 1;
+        doc.user.cam_offset = 0.0;
+        doc.user
+            .suppress_flags
+            .insert("suppress.AskQuitGame".to_owned(), true);
+        doc.user
+            .suppress_flags
+            .insert("suppress.TradeShipWarning".to_owned(), true);
+        doc.user
+            .suppress_flags
+            .insert("suppress.ConConfirmCreateContract".to_owned(), true);
+
+        let rep = apply_studio_document(
+            &doc,
+            &StudioApplyOptions {
+                char_targets: vec![char_path.clone()],
+                user_targets: vec![user_path.clone()],
+                apply_hud_camera_qol: true,
+                apply_suppress: true,
+                ..StudioApplyOptions::default()
+            },
+            &backups,
+            false,
+        )
+        .expect("apply should succeed without corrupting types");
+        assert_eq!(rep.char_updated, 1);
+        assert_eq!(rep.user_updated, 1);
+        assert!(rep.skipped.is_empty());
+
+        let c_raw = decode_dat_json(&char_path).unwrap();
+        assert!(
+            c_raw["bytes:enableWindowBlur"].is_object(),
+            "top-level enableWindowBlur must stay a dict"
+        );
+        assert_eq!(
+            c_raw["bytes:ui"]["bytes:shipHudNew_healthDisplayMode"]["tuple"][1].as_str(),
+            Some("bytes:exact")
+        );
+
+        let u_raw = decode_dat_json(&user_path).unwrap();
+        assert_eq!(
+            u_raw["bytes:ui"]["bytes:cameraOffset"]["tuple"][1].as_i64(),
+            Some(0)
+        );
+        assert_eq!(
+            u_raw["bytes:suppress"]["bytes:suppress.AskQuitGame"]["tuple"][1].as_i64(),
+            Some(6)
+        );
+        assert_eq!(
+            u_raw["bytes:suppress"]["bytes:suppress.TradeShipWarning"]["tuple"][1].as_i64(),
+            Some(1)
+        );
+        assert_eq!(
+            u_raw["bytes:suppress"]["bytes:suppress.ConConfirmCreateContract"]["tuple"][1].as_i64(),
+            Some(6)
+        );
+
+        let reloaded = load_studio_document(Some(&char_path), Some(&user_path), None).unwrap();
+        assert_eq!(reloaded.health_display_mode, 1);
+        assert!(reloaded.enable_window_blur);
 
         let _ = fs::remove_dir_all(&dir);
     }

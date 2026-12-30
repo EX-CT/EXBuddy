@@ -55,7 +55,7 @@ pub struct EvePublicConfig {
     pub char_texture_quality: i64,
     /// 超分技术（0=关，1=FSR1，2=FSR2，3=DLSS，4=自动）。
     pub upscaling_technique: i64,
-    /// 超分档位（0=性能，1=平衡，2=画质，3=原生，4=自动）。
+    /// 超分档位（1=超性能，2=性能，3=平衡，4=画质/自动；EVE 不接受 0）。
     pub upscaling_setting: i64,
     /// 快速捏人开关（0/1）。
     pub fast_character_creation: i64,
@@ -139,7 +139,7 @@ impl EvePublicConfig {
     pub fn apply_graphics_preset(&mut self, preset: &str) {
         match preset {
             "low" => {
-                self.shader_quality = 0;
+                self.shader_quality = 1;
                 self.texture_quality = 0;
                 self.lod_quality = 0;
                 self.shadow_quality = 0;
@@ -152,6 +152,8 @@ impl EvePublicConfig {
                 self.frame_generation = false;
                 self.char_cloth_simulation = 0;
                 self.char_texture_quality = 0;
+                self.upscaling_technique = 0;
+                self.upscaling_setting = 1;
             }
             "ultra" => {
                 self.shader_quality = 2;
@@ -434,7 +436,7 @@ pub fn update_public_yaml_content(raw: &str, cfg: &EvePublicConfig) -> String {
                 ("device", "charClothSimulation") => Some(cfg.char_cloth_simulation.clamp(0, 1).to_string()),
                 ("device", "charTextureQuality") => Some(cfg.char_texture_quality.clamp(0, 2).to_string()),
                 ("device", "upscalingTechnique") => Some(cfg.upscaling_technique.clamp(0, 4).to_string()),
-                ("device", "upscalingSetting") => Some(cfg.upscaling_setting.clamp(0, 4).to_string()),
+                ("device", "upscalingSetting") => Some(cfg.upscaling_setting.clamp(1, 4).to_string()),
                 ("device", "fastCharacterCreation") => Some(cfg.fast_character_creation.clamp(0, 1).to_string()),
                 ("ui", "clientFontSize") => Some(cfg.client_font_size.clamp(0, 3).to_string()),
                 _ => None,
@@ -563,5 +565,16 @@ ui:
         assert_eq!(reparsed.suppress_turret, 1);
         assert!((reparsed.master_volume - 0.4).abs() < 1e-6);
         assert_eq!(reparsed.client_font_size, 1);
+
+        // 验证 upscalingSetting=0 会被强制夹取为安全值 1，且低画质预设不会写入 shaderQuality=0
+        cfg.upscaling_setting = 0;
+        let clamped = parse_public_yaml_content(&update_public_yaml_content(&out, &cfg));
+        assert_eq!(clamped.upscaling_setting, 1);
+
+        let mut low = EvePublicConfig::default();
+        low.apply_graphics_preset("low");
+        assert_eq!(low.shader_quality, 1);
+        assert_eq!(low.upscaling_technique, 0);
+        assert_eq!(low.upscaling_setting, 1);
     }
 }

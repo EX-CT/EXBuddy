@@ -3404,7 +3404,7 @@ fn render_display_audio_tab(app: &ExBuddyApp, cx: &mut Context<ExBuddyApp>) -> i
             "超分档位",
             "upscalingSetting",
             pubc.upscaling_setting,
-            &[(0, "性能"), (1, "平衡"), (2, "画质"), (3, "原生"), (4, "自动")],
+            &[(1, "超性能"), (2, "性能"), (3, "平衡"), (4, "画质/自动")],
             "upset",
             cx,
         ))
